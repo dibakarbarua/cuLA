@@ -1,0 +1,1361 @@
+cuLA Repository Map
+===================
+
+Purpose
+-------
+This file is a first-pass map of the repository built around two concrete execution stories:
+
+1. A KDA prefill test that starts in pytest, passes through Python and FLA-side preprocessing, and then drops into the native Hopper CUDA/CUTLASS stack.
+2. A decode test that starts in pytest and goes through the CuTe DSL JIT path in Python.
+
+I also include the hybrid SM100 chunk-KDA path because that is where the repository's overall architecture really clicks: it mixes FLA/Triton-style preprocessing, native CUDA extension calls, and CuTe DSL kernels inside one forward path.
+
+If you only read one thing in this repo before browsing files directly, read this file.
+
+
+0. Executive Summary
+--------------------
+
+There are really three execution styles in this repository:
+
+- Style A: Python wrapper -> native PyTorch CUDA extension -> CUTLASS/CUDA kernels
+  Example: Hopper fused KDA prefill in `cula/kda/hopper_fused_fwd.py`.
+
+- Style B: Python wrapper -> CuTe DSL kernel compiled and launched from Python
+  Example: decode in `cula/lightning/la_decode.py`.
+
+- Style C: Python wrapper -> some native CUDA extension calls + some CuTe DSL kernels + some FLA helper ops
+  Example: Blackwell chunk KDA in `cula/kda/chunk.py`.
+
+The most important mental model is:
+
+- "Prefill" here means processing a full prompt sequence or packed prompt tokens.
+- "Decode" here means processing one token step while updating a recurrent state.
+- `tests/` gives the cleanest entrypoints.
+- `cula/` is the Python orchestration layer.
+- `csrc/api/` is the Python/C++ boundary for native kernels.
+- `csrc/kda/sm90/` and `csrc/kda/sm100/` are the real native kernel stacks.
+- `cula/ops/` contains CuTe DSL kernels that compile from Python instead of going through the native extension.
+
+
+1. Recommended Reading Order
+----------------------------
+
+If you want a guided first pass, use this order:
+
+1. `tests/test_kda_fused_fwd.py`
+2. `cula/utils.py`
+3. `cula/kda/hopper_fused_fwd.py`
+4. `csrc/api/pybind.cu`
+5. `csrc/api/kda_sm90.cu`
+6. `csrc/kda/sm90/kda_fwd_sm90.cu`
+7. `csrc/kda/sm90/prefill_kernel_kda_fwd_sm90.cuh`
+8. `csrc/kda/sm90/kernel/builder_kda_fwd.hpp`
+9. `csrc/kda/sm90/kernel/kernel_kda_fwd.hpp`
+10. `csrc/kda/sm90/collective/mainloop_kda_fwd.hpp`
+
+Then switch to decode:
+
+1. `tests/test_la_decode.py`
+2. `cula/lightning/la_decode.py`
+
+Then switch to the hybrid Blackwell chunk path:
+
+1. `tests/test_kda.py`
+2. `tests/test_kda_compare_fla.py`
+3. `cula/kda/chunk.py`
+4. `cula/kda/chunk_fwd.py`
+5. `cula/kda/chunk_intra.py`
+6. `csrc/api/kda_sm100.cu`
+7. `csrc/kda/sm100/kda_fwd_intra_kernel_sm100.hpp`
+8. `csrc/kda/sm100/kda_fwd_recomp_w_u_kernel_sm100.hpp`
+9. `cula/ops/chunk_delta_h.py`
+10. `cula/ops/fwd_o.py`
+
+
+2. High-Level Repository Layout By Responsibility
+-------------------------------------------------
+
+`tests/`
+- Best entrypoints for understanding real execution.
+- The tests show what shape conventions the public APIs really expect.
+- They also reveal which codepaths are Hopper-only vs Blackwell-only.
+
+`tests/conftest.py`
+- Defines the `sm100_only` and `sm90_only` markers.
+- Important nuance: "sm90_only" here really means "skip on SM100". That is how the test suite separates Hopper fused prefill from Blackwell chunk tests.
+
+`cula/utils.py`
+- Central device dispatch and utility helpers.
+- `get_kda_fused_fwd(device)` decides whether the fused prefill implementation is available.
+- Right now Hopper fused prefill is wired up, Blackwell fused prefill is still intentionally unavailable from that dispatcher.
+
+`cula/kda/`
+- Python-facing KDA APIs.
+- `hopper_fused_fwd.py`: Hopper fused prefill path.
+- `blackwell_fused_fwd.py`: CuTe DSL Blackwell fused prefill work-in-progress.
+- `chunk.py`: Blackwell chunked KDA autograd entrypoint.
+- `chunk_fwd.py`: forward orchestration.
+- `chunk_intra.py`: intra-chunk logic and native calls.
+
+`cula/lightning/`
+- Lightning-attention-style decode path.
+- `la_decode.py` is a pure Python CuTe DSL launch path.
+
+`cula/ops/`
+- CuTe DSL kernels compiled from Python.
+- These are "real GPU kernels", but they do not go through `csrc/api/pybind.cu`.
+- Important examples:
+  - `chunk_delta_h.py`
+  - `fwd_o.py`
+  - `lightning_attn.py`
+  - `linear_attn.py`
+
+`csrc/api/`
+- The native extension boundary.
+- `pybind.cu` registers the functions that appear under `import cula.cudac as cula_cuda`.
+- `kda_sm90.cu` and `kda_sm100.cu` are thin parameter-packing and launch wrappers, not the full kernels.
+
+`csrc/kda/sm90/`
+- Hopper native prefill implementation.
+- Organized in CUTLASS style:
+  - launch wrapper
+  - builder
+  - kernel shell
+  - collective mainloop
+  - load/store helpers
+  - scheduler
+
+`csrc/kda/sm100/`
+- Blackwell native kernels used by the chunk path.
+- These primarily cover the "intra-chunk" and "recompute W/U" parts.
+
+
+3. Example A: Hopper KDA Prefill Walkthrough
+--------------------------------------------
+
+Representative test case
+------------------------
+Use this exact parameter set from `tests/test_kda_fused_fwd.py`:
+
+- `B=2`
+- `T=1500`
+- `H=4`
+- `D=128`
+- `use_gate_in_kernel=True`
+- `safe_gate=True`
+- `dtype=torch.bfloat16`
+
+Why this is a good example:
+
+- It is fused prefill, so it exercises the Hopper native CUDA path.
+- It uses the gate-related arguments `A_log` and `dt_bias`.
+- It uses `initial_state` and `output_final_state=True`.
+- It is not varlen, so the first read is simpler than the `cu_seqlens` tests.
+
+
+3.1 Test-level story
+--------------------
+
+Primary file:
+- `tests/test_kda_fused_fwd.py`
+
+The test does three computations:
+
+1. A naive reference:
+   - `naive_recurrent_kda(...)`
+
+2. An FLA baseline:
+   - `fla.ops.chunk_kda(...)`
+
+3. The cuLA fused implementation:
+   - `cula_kda_fused_fwd = get_kda_fused_fwd(device)`
+   - `tri, tri_ht = cula_kda_fused_fwd(...)`
+
+So the fused cuLA path is being checked against both:
+
+- the mathematical reference
+- the existing FLA chunk implementation
+
+Important input shapes in the dense prefill test:
+
+- `q, k, v`: `[B, T, H, D]`
+- `g`: `[B, T, H, D]`
+- `beta`: `[B, T, H]`
+- `A_log`: `[H]`
+- `dt_bias`: `[H * D]`
+- `h0`: `[B, H, D, D]`
+
+Important semantic point:
+
+- The test flag name `use_gate_in_kernel=True` is user-facing API language, but in the Hopper fused path the gate preprocessing still happens in the Python wrapper before the native kernel launch.
+- Likewise `use_qk_l2norm_in_kernel=True` is also implemented in the Python wrapper via `l2norm_fwd`, not inside the SM90 C++ kernel.
+
+That is one of the easiest places to get confused on a first read.
+
+
+3.2 Architecture dispatch
+-------------------------
+
+Primary file:
+- `cula/utils.py`
+
+The fused path starts with:
+
+- `get_kda_fused_fwd(device)`
+
+This function:
+
+- inspects the device compute capability
+- returns Hopper fused prefill on SM90
+- raises `NotImplementedError` for Blackwell fused prefill today
+
+So for the current codebase:
+
+- Hopper fused prefill is the "real" fused native prefill path.
+- Blackwell users mainly use the chunked KDA stack, not the fused dispatcher.
+
+
+3.3 Python entrypoint for fused prefill
+---------------------------------------
+
+Primary file:
+- `cula/kda/hopper_fused_fwd.py`
+
+Public function:
+- `cula_kda_prefill(...)`
+
+Actual autograd body:
+- `HopperChunkKDAFunction.forward(...)`
+
+Responsibilities of `cula_kda_prefill(...)`:
+
+- Assert the device is Hopper with `assert_hopper()`.
+- Enforce `safe_gate=True`.
+- Validate shapes and dtypes.
+- Validate `initial_state` shape against `cu_seqlens` when varlen is used.
+- Default `scale` to `1 / sqrt(head_dim)` if omitted.
+- Forward everything into `HopperChunkKDAFunction.apply(...)`.
+
+Important nuance:
+
+- `output_final_state` is part of the public signature and docstring.
+- In the current implementation, the Python forward path always asks the native call to materialize a final-state tensor and returns it.
+- So this flag is more "API shape compatibility" than a strict native allocation toggle in the current Hopper path.
+
+
+3.4 What the Python wrapper actually does before the native launch
+------------------------------------------------------------------
+
+Inside `HopperChunkKDAFunction.forward(...)`, the wrapper performs the following steps.
+
+Step 1: Normalize sequence metadata
+
+- If `cu_seqlens` is absent, it builds a uniform packed sequence descriptor with:
+  - `prepare_uniform_cu_seqlens(batch_size, seq_len, device, torch.int32)`
+- For dense input `[B, T, ...]`, this produces:
+  - `[0, T, 2T, 3T, ...]`
+
+Step 2: Pack batch into a single flat token dimension
+
+- If `batch_size != 1`, it rearranges:
+  - `[B, T, ...] -> [1, B*T, ...]`
+
+Why this matters:
+
+- The native kernel API wants "packed tokens plus `cu_seqlens`".
+- Even dense batches are converted into that representation.
+- That means the native layer does not fundamentally distinguish dense from varlen. Dense is just a simple `cu_seqlens`.
+
+Step 3: Gate preprocessing
+
+If `use_gate_in_kernel=True`, the wrapper computes:
+
+- `g = kda_gate_chunk_cumsum(...)`
+
+Otherwise it computes:
+
+- `g = chunk_local_cumsum(...)`
+
+Both of these come from FLA-side Python ops and are the closest thing in this path to the "Triton preprocessing layer".
+
+Conceptually, this step turns raw gate inputs into a cumulative per-token decay representation that the native kernel consumes as `alpha`.
+
+Important semantic rename:
+
+- Python variable `g` becomes native argument `alpha`.
+- In the C++ launcher you will see it passed as `alpha_`.
+
+Step 4: Optional L2 normalization
+
+If `use_qk_l2norm_in_kernel=True`, the wrapper does:
+
+- `q, q_rstd = l2norm_fwd(q)`
+- `k, k_rstd = l2norm_fwd(k)`
+
+Again, despite the flag name, this happens in the Python wrapper before native launch.
+
+Step 5: Final layout conversion for the native API
+
+The wrapper reshapes:
+
+- `q`: `[1, packed_seq, H, D] -> [packed_seq, H, D]`
+- `k`: `[1, packed_seq, H, D] -> [packed_seq, H, D]`
+- `v`: `[1, packed_seq, H, D] -> [packed_seq, H, D]`
+- `g`: `[1, packed_seq, H, D] -> [packed_seq, H, D]`
+- `beta`: `[1, packed_seq, H] -> [packed_seq, H]`
+
+This is the most important shape transition in the fused prefill path.
+
+Step 6: Allocate workspace
+
+- `workspace_size = sm_count * 128`
+- buffer comes from `_get_cache_buf("hopper_kda_fwd_workspace", ...)`
+
+This workspace is used by the CUTLASS device wrapper for the output-store tensormap / workspace initialization.
+
+Step 7: Call the native extension
+
+- `cula_cuda.kda_fwd_prefill(...)`
+
+Arguments conceptually become:
+
+- output tensor pointer or auto-allocate
+- output state pointer or auto-allocate
+- packed Q/K/V
+- initial recurrent state
+- packed gate-as-alpha
+- beta
+- `cu_seqlens`
+- workspace
+- scale
+- safe_gate flag
+
+
+3.5 Python/C++ boundary
+-----------------------
+
+Primary file:
+- `csrc/api/pybind.cu`
+
+This file defines the `cula.cudac` module and exports:
+
+- `chunk_kda_fwd_intra_cuda`
+- `recompute_w_u_cuda`
+- `kda_fwd_prefill`
+
+For the Hopper fused path, the relevant symbol is:
+
+- `m.def("kda_fwd_prefill", &kda_fwd_prefill);`
+
+That is the exact point where the Python call in `hopper_fused_fwd.py` crosses into the native extension.
+
+
+3.6 Native API wrapper for SM90
+-------------------------------
+
+Primary file:
+- `csrc/api/kda_sm90.cu`
+
+This file is not the whole kernel. It is a strict validation and launch wrapper.
+
+Its responsibilities are:
+
+- Check Q/K/V dtypes are `bf16`.
+- Check `cu_seqlens` is `int32`.
+- Check contiguity.
+- Allocate output if Python passed `None`.
+- Allocate output-state if Python passed `None`.
+- Check shapes of optional:
+  - `alpha`
+  - `beta`
+  - `input_state`
+- Compute default scale if needed.
+- Capture the current CUDA stream.
+- Capture SM count.
+- Call:
+  - `kda::sm90::launch_kda_fwd_prefill_kernel<Sm90, bf16, bf16, float>(...)`
+
+Important layout contract at this layer:
+
+- Q/K/V are already packed as `[packed_seq, H, D]`
+- output is `[packed_seq, H, D]`
+- output_state is `[num_seqs, H, D, D]`
+
+Stride semantics passed to the deeper kernel stack:
+
+- token stride = `num_heads * head_size`
+- head stride = `head_size`
+
+So once you are in native code, the layout is not "batch, seq, head, dim" anymore. It is "packed sequence tokens, head, dim", with `cu_seqlens` carrying the per-sequence boundaries.
+
+
+3.7 SM90 launch dispatch
+------------------------
+
+Primary files:
+- `csrc/kda/sm90/kda_fwd_sm90.cu`
+- `csrc/kda/sm90/kda_fwd_sm90_safe_gate.cu`
+
+`kda_fwd_sm90.cu` is a dispatch shell.
+
+What it does:
+
+- Look at which optional pointers are null:
+  - `beta != nullptr`
+  - `alpha != nullptr`
+  - `input_state != nullptr`
+- Look at `safe_gate`
+- Choose a template instantiation of:
+  - `launch_kda_fwd_prefill_kernel_gbai<NeedsBeta, NeedsAlpha, InitStateFromInput, SafeGate, ...>`
+
+What is important today:
+
+- The actual supported path is narrow and explicit.
+- The code currently only expects the combination:
+  - `needs_beta = true`
+  - `needs_alpha = true`
+  - `safe_gate = true`
+  - `init_state = true or false`
+
+The safe-gate explicit instantiations live in:
+
+- `csrc/kda/sm90/kda_fwd_sm90_safe_gate.cu`
+
+This separation exists so the build does not instantiate every variant in one translation unit.
+
+
+3.8 CUTLASS device wrapper and arguments packing
+------------------------------------------------
+
+Primary file:
+- `csrc/kda/sm90/prefill_kernel_kda_fwd_sm90.cuh`
+
+This is the first file where the launch stops looking like a thin wrapper and starts looking like a CUTLASS operation.
+
+This file:
+
+- defines the fully templated launcher
+- builds an `Options` type from tags like:
+  - `kSafeGate`
+  - `kInitStateFromInput`
+  - `kNeedsAlpha`
+  - `kNeedsBeta`
+  - `kIsDeltaRule`
+- fixes the tile shape:
+  - `TileShape = Shape<_64, _64, _128>`
+- uses CUTLASS `device::Universal<...>` around the kernel type chosen by the builder
+- creates the `Arguments` struct used by CUTLASS
+- runs:
+  - `op.can_implement(arguments)`
+  - `op.initialize(arguments, workspace_buffer, stream)`
+  - `op.run(stream)`
+
+The key conceptual transition here is:
+
+- The code stops manually launching a raw CUDA kernel.
+- Instead it constructs a CUTLASS device operation object that knows how to initialize workspace and run the underlying kernel.
+
+Important meaning of the tile shape:
+
+- sequence tile for Q/O: 64
+- sequence tile for K/V: 64
+- head dimension: 128
+
+That matches the test cases that all use `D=128`.
+
+
+3.9 Builder layer
+-----------------
+
+Primary file:
+- `csrc/kda/sm90/kernel/builder_kda_fwd.hpp`
+
+This builder wires together three pieces:
+
+1. The collective mainloop:
+   - `FlatMainloopTmaWarpSpecializedKdaFwd`
+
+2. The scheduler:
+   - `IndividualTileScheduler`
+
+3. The kernel shell:
+   - `FlatKernelTmaWarpSpecializedKdaFwd`
+
+So the builder answers:
+
+- Which mainloop implementation?
+- Which scheduler?
+- Which kernel wrapper around that mainloop?
+
+This is a standard CUTLASS-style layering move:
+
+- builder picks components
+- kernel shell coordinates them
+- collective mainloop contains the math/dataflow details
+
+
+3.10 Scheduler layer
+--------------------
+
+Primary file:
+- `csrc/kda/sm90/kernel/tile_scheduler.hpp`
+
+The scheduler is much simpler than the rest of the native stack, but it is important because it explains the grid.
+
+`IndividualTileScheduler` does:
+
+- `grid.x = num_seqs * num_heads`
+- one CTA handles one `(sequence, head)` work item
+- use `cu_seqlens` to recover:
+  - sequence start token offset
+  - sequence length
+
+The `WorkDesc` it produces contains:
+
+- `seq_idx`
+- `head_idx`
+- `tok_offset`
+- `seq_len`
+
+This is the cleanest place to understand how packed tokens plus `cu_seqlens` are turned back into per-sequence work.
+
+For dense input with `B=2` and `H=4`:
+
+- `num_seqs = 2`
+- `grid.x = 2 * 4 = 8`
+
+So there are 8 CTAs in the x-dimension, one per sequence-head pair.
+
+
+3.11 Kernel shell
+-----------------
+
+Primary file:
+- `csrc/kda/sm90/kernel/kernel_kda_fwd.hpp`
+
+This file is the orchestration shell around the collective mainloop.
+
+What it defines:
+
+- shared storage structure
+- pipeline types and states
+- role assignment for warp groups
+- workspace size computation
+- argument translation to underlying params
+- the actual `operator()(params, smem)` device entry
+
+The most useful thing to understand first is the warp-group role split:
+
+- WarpGroup `LdSt`
+  - load and store management
+  - subroles:
+    - `LoadQKV`
+    - `StoreO`
+    - `LoadBeta`
+    - `LoadAlpha`
+
+- WarpGroup `Math0`
+- WarpGroup `Math1`
+  - main state-math workers
+
+- WarpGroup `MathA`
+  - auxiliary math worker
+
+Pipelines you see here are the synchronization skeleton of the kernel:
+
+- Q pipeline
+- K pipeline
+- V pipeline
+- O pipeline
+- QK pipeline
+- KK pipeline
+- Alpha-last pipeline
+- Alpha pipeline
+- Beta pipeline
+
+This file is where the kernel becomes understandable as a distributed system inside one CTA:
+
+- one warp-group produces data
+- another consumes it
+- barriers and pipeline states keep everything ordered
+
+
+3.12 Collective mainloop: where the actual fused kernel logic lives
+-------------------------------------------------------------------
+
+Primary file:
+- `csrc/kda/sm90/collective/mainloop_kda_fwd.hpp`
+
+Supporting files:
+
+- `csrc/kda/sm90/collective/common.hpp`
+- `csrc/kda/sm90/collective/load_tma.hpp`
+- `csrc/kda/sm90/collective/load_predicated.hpp`
+- `csrc/kda/sm90/collective/store_tma.hpp`
+- `csrc/kda/sm90/collective/named_barriers.hpp`
+- `csrc/kda/sm90/utils/math_order_barrier.hpp`
+
+This is the real heart of the SM90 fused prefill path.
+
+What this file decides:
+
+- how Q/K/V/O tiles are laid out
+- how alpha and beta are loaded
+- how many warp groups do each part of the work
+- which GMMA/collective builders are used
+- how state math and auxiliary math are sequenced
+- how safe-gate behavior is specialized
+- how TMA loads and stores are synchronized
+
+Useful mental model:
+
+- `kernel_kda_fwd.hpp` is the conductor
+- `mainloop_kda_fwd.hpp` is the orchestra
+
+You do not need to understand every template alias on the first pass.
+What matters first is:
+
+- It is a warp-specialized TMA-driven fused kernel.
+- It assumes `NeedsAlpha` and `NeedsBeta`.
+- It is specialized for `safe_gate=true`.
+- It is built around sequence tiles of 64 and head dim 128.
+
+
+3.13 Return path to Python
+--------------------------
+
+After CUTLASS finishes:
+
+- native code returns:
+  - output `[packed_seq, H, D]`
+  - final state `[num_seqs, H, D, D]`
+
+The Python wrapper then:
+
+- reshapes output back to `[B, T, H, D]`
+- leaves final state as `[num_seqs, H, D, D]`
+
+That pair becomes:
+
+- `tri`
+- `tri_ht`
+
+and the test compares them against:
+
+- naive reference
+- FLA chunk reference
+
+
+3.14 What changes for varlen fused prefill
+------------------------------------------
+
+Relevant test:
+- `tests/test_kda_fused_fwd.py::test_safe_gate_chunk_varlen`
+
+The main differences are:
+
+- Input batch must already be flattened to `B=1`.
+- `cu_seqlens` is provided explicitly.
+- `initial_state.shape[0]` must equal `len(cu_seqlens) - 1`.
+- The scheduler's `seq_len` and `tok_offset` now reflect genuinely irregular sequence boundaries rather than dense `T`.
+
+Conceptually though, the native stack is the same:
+
+- packed tokens
+- `cu_seqlens`
+- one CTA per `(sequence, head)`
+
+
+4. Example B: Decode Walkthrough
+--------------------------------
+
+Representative test case
+------------------------
+Use:
+
+- `tests/test_la_decode.py::test_output_vs_torch_ref[B=32]`
+
+Why `B=32` is a good first example:
+
+- It is a clean correctness test against a PyTorch reference.
+- It stays on the "small batch" decode branch.
+- It still has enough batch size to show the branch decision logic.
+
+Key inputs in the test:
+
+- `q, k, v`: `[B, H, D]`
+- `state`: `[B, H, D, D]`
+- `decay_scales`: `[H]`
+- `scale = D**-0.5`
+
+
+4.1 Test-level story
+--------------------
+
+Primary file:
+- `tests/test_la_decode.py`
+
+The test builds:
+
+1. A pure PyTorch reference:
+   - `torch_la_decode_ref(...)`
+
+2. The cuLA decode path:
+   - `run_la_decode(...)`
+   - `linear_attention_decode(...)`
+
+Reference math:
+
+- `state_new = state * exp(-decay) + k outer v`
+- `o = q @ state_new`
+
+This test is especially helpful because the reference is easy to reason about and matches the in-kernel math very closely.
+
+
+4.2 Important layout conversion before kernel launch
+----------------------------------------------------
+
+Primary file:
+- `tests/test_la_decode.py`
+
+Helper function:
+- `run_la_decode(...)`
+
+This helper does the most important decode-side layout conversion:
+
+- input state arrives as `[B, H, K, V]`
+- kernel wants state laid out as `[B * H, V, K]`
+
+So it performs:
+
+- permute `[B, H, K, V] -> [B, H, V, K]`
+- reshape `[B, H, V, K] -> [B*H, V, K]`
+
+This transposed packed state is called:
+
+- `state_cute`
+
+That same tensor is both:
+
+- input recurrent state
+- in-place updated output state
+
+This is a key difference from the Hopper fused prefill path, which returns a separately materialized `final_state`.
+
+
+4.3 Python decode entrypoint
+----------------------------
+
+Primary file:
+- `cula/lightning/la_decode.py`
+
+Public function:
+- `linear_attention_decode(...)`
+
+This function is designed to be interface-compatible with an existing Triton-style decode API, which is why it accepts a lot of compatibility parameters:
+
+- `stride_q`
+- `stride_k`
+- `stride_v`
+- `stride_s`
+- `stride_o`
+- `K_SPLIT_DIM`
+- `V_SPLIT_DIM`
+
+Important first-pass reality:
+
+- The current CuTe implementation does not really use those stride parameters as a low-level layout contract.
+- `K_SPLIT_DIM` splitting is not supported.
+- `s_offsets` is passed through but the current implementation comments explicitly say it is not actually used yet.
+
+So this API is partly "shape-compatible wrapper", not pure minimal interface.
+
+
+4.4 Branching: small batch vs big batch
+---------------------------------------
+
+Inside `linear_attention_decode(...)`:
+
+- if `B <= 32`, use:
+  - `run_la_decode_kernel_small_batch_pretranspose`
+
+- else use:
+  - `run_la_decode_kernel_big_batch_pretranspose`
+
+For `B=32`, the small-batch branch is taken.
+
+This is one of the main reasons `test_output_vs_torch_ref` is parameterized over many `B` values:
+
+- `B=1..32` covers the small-batch path
+- `B=64,128,256` covers the big-batch path
+
+
+4.5 CuTe JIT compilation path
+-----------------------------
+
+Primary file:
+- `cula/lightning/la_decode.py`
+
+`linear_attention_decode(...)` computes a cache key from:
+
+- `B`
+- `T`
+- `H`
+- `HEAD_DIM`
+- `softmax_scale`
+- `USE_FAST_MATH`
+
+Then it calls:
+
+- `_get_compiled_kernel(...)`
+
+This function just returns a cached dictionary object.
+On the first invocation for a cache key, the function then:
+
+- chooses the small or big launch wrapper
+- converts tensors to CuTe runtime handles with `from_dlpack(...)`
+- calls `cute.compile(...)`
+
+This is the important architectural point:
+
+- decode does not cross into `csrc/api/pybind.cu`
+- instead, Python directly compiles the CuTe DSL kernel and then launches it
+
+So this path is:
+
+pytest -> Python wrapper -> CuTe compile cache -> generated GPU kernel
+
+not:
+
+pytest -> Python wrapper -> pybind extension -> C++ launcher -> kernel
+
+
+4.6 Launch wrapper for small-batch decode
+-----------------------------------------
+
+Primary function:
+- `run_la_decode_kernel_small_batch_pretranspose(...)`
+
+What it sets up:
+
+- cp.async copy atom
+- a 4x32 thread layout
+- `vec_size = TILE_K // 32`
+- staged shared-memory layout:
+  - `(TILE_V, TILE_K, NUM_STAGES)`
+- dynamic shared-memory byte count
+
+It finally launches:
+
+- `la_decode_kernel_small_batch_pretranspose(...).launch(...)`
+
+Launch shape for small batch:
+
+- grid: `(batch_size * NUM_BLOCKS_PER_STATE, 1, 1)`
+- block: `[NUM_THREADS, 1, 1]`
+
+Constants at the top of the file explain the design:
+
+- `TILE_V = 8`
+- `TILE_K = 128`
+- `NUM_STAGES = 2`
+- `NUM_THREADS = 128`
+- `NUM_BLOCKS_PER_STATE = 8`
+
+The small-batch design splits a single state across multiple CTAs in the V dimension.
+
+
+4.7 The actual small-batch decode kernel
+----------------------------------------
+
+Primary function:
+- `la_decode_kernel_small_batch_pretranspose(...)`
+
+The kernel works roughly like this:
+
+1. Figure out which batch/head/V-slab this block owns.
+2. Allocate shared memory for staged state tiles and output.
+3. Load `q`, `k`, `v` into registers.
+4. Compute:
+   - `r_decay = exp(-decay_scale[h])`
+5. Prefetch state tiles from global memory to shared memory with cp.async.
+6. For each V tile:
+   - wait for staged load
+   - optionally prefetch the next tile
+   - for each row:
+     - load old state row into registers
+     - decay it
+     - add rank-1 update `k * v_row`
+     - write updated state back through `gDst`
+     - accumulate dot with `q`
+7. Reduce within the warp using butterfly shuffle.
+8. Store bf16 outputs.
+
+Conceptually, this is a fused "update state and compute output" decode kernel:
+
+- state update:
+  - `state_new = exp(-decay) * state_old + k outer v`
+- output:
+  - `o = q @ state_new`
+
+The PyTorch reference in the test file is intentionally very close to this logic, which makes this path much easier to verify mentally than the fused KDA prefill stack.
+
+
+4.8 Big-batch decode path
+-------------------------
+
+Primary functions:
+
+- `run_la_decode_kernel_big_batch_pretranspose(...)`
+- `la_decode_kernel_big_batch_pretranspose(...)`
+
+This path uses the same core mathematical idea, but changes launch strategy:
+
+- one CTA per packed state instead of multiple CTAs per state slab
+
+It still:
+
+- stages state tiles in shared memory
+- keeps `q`, `k`, `v` in registers
+- updates state in place
+- computes output in the same fused pass
+
+So the big difference is execution geometry, not formula.
+
+
+4.9 Decode path summary in one line
+-----------------------------------
+
+`tests/test_la_decode.py`
+-> `run_la_decode(...)`
+-> state transpose `[B,H,K,V] -> [B*H,V,K]`
+-> `linear_attention_decode(...)`
+-> `cute.compile(...)` on first call
+-> small-batch or big-batch CuTe DSL kernel launch
+-> in-place state update plus output write
+-> transpose state back to `[B,H,K,V]` for the test assertion
+
+
+5. Hybrid SM100 Chunk KDA Path
+------------------------------
+
+Why this section matters
+------------------------
+
+If you want a holistic understanding of the codebase, you should not stop at Hopper fused prefill and decode.
+
+The chunk path on Blackwell is the place where the repo's architectural style becomes obvious:
+
+- some preprocessing comes from FLA helpers
+- some work is done by native CUDA extension kernels
+- some work is done by CuTe DSL kernels launched from Python
+- backward relies on a different path again
+
+That mixed architecture is the repo's normal mode outside the Hopper fused prefill fast path.
+
+
+5.1 Best tests for this path
+----------------------------
+
+Use these:
+
+- `tests/test_kda.py`
+- `tests/test_kda_compare_fla.py`
+
+Roughly:
+
+- `test_kda.py` compares against naive recurrent KDA
+- `test_kda_compare_fla.py` compares against FLA chunk KDA
+
+Both call:
+
+- `cula.kda.chunk_kda(...)`
+
+
+5.2 Top-level Python entrypoint
+-------------------------------
+
+Primary file:
+- `cula/kda/chunk.py`
+
+Public function:
+- `chunk_kda(...)`
+
+Autograd body:
+- `ChunkKDAFunction.forward(...)`
+- `ChunkKDAFunction.backward(...)`
+
+Forward-side responsibilities:
+
+- optional `l2norm_fwd`
+- prepare `chunk_indices` from `cu_seqlens`
+- call `chunk_kda_fwd(...)`
+- save tensors for backward
+
+Backward-side responsibilities:
+
+- call FLA-side `chunk_kda_bwd(...)`
+- optionally apply `l2norm_bwd`
+
+So the forward is a custom cuLA hybrid path, but the backward is still tied strongly to the FLA operator stack.
+
+
+5.3 Forward orchestration
+-------------------------
+
+Primary file:
+- `cula/kda/chunk_fwd.py`
+
+This file breaks the forward pass into three major phases:
+
+1. Gate preparation
+2. Intra-chunk math
+3. Inter-chunk state/update/output
+
+Phase 1: Gate preparation
+
+- `kda_gate_chunk_cumsum(...)` if `use_gate_in_kernel=True`
+- otherwise `chunk_local_cumsum(...)`
+
+Again, this is Python-side preprocessing using FLA helper ops.
+
+Phase 2: Intra-chunk matrices and W/U
+
+- `chunk_kda_fwd_intra(...)`
+
+This produces:
+
+- `Aqk`
+- `Akk`
+- `w`
+- `u`
+- optionally `kg`
+
+This is where the path enters the native SM100 extension.
+
+Phase 3: Inter-chunk recurrent state and output
+
+- `chunk_gated_delta_rule_fwd_h(...)` from `cula/ops/chunk_delta_h.py`
+- `chunk_gla_fwd_o(...)` from `cula/ops/fwd_o.py`
+
+These are CuTe DSL kernels compiled/launched from Python, not `csrc/api` extension calls.
+
+That is why I call this path "hybrid":
+
+- native extension for some kernels
+- CuTe DSL for others
+
+
+5.4 Native SM100 intra-chunk call
+---------------------------------
+
+Primary files:
+
+- `cula/kda/chunk_intra.py`
+- `csrc/api/kda_sm100.cu`
+- `csrc/kda/sm100/kda_fwd_intra_kernel_sm100.hpp`
+- `csrc/kda/sm100/kda_fwd_intra_mainloop_sm100.hpp`
+
+In `chunk_intra.py`, the forward call:
+
+- allocates `Aqk` and `Akk`
+- flattens batch into packed tokens when needed
+- creates a `tile_counter`
+- calls:
+  - `cula_cuda.chunk_kda_fwd_intra_cuda(...)`
+
+The C++ wrapper in `csrc/api/kda_sm100.cu` then:
+
+- fills `KDA_fwd_intra_params`
+- computes total lengths and metadata
+- installs `StaticPersistentTileScheduler::Params`
+- calls:
+  - `run_kda_fwd_intra_sm100(params, stream)`
+
+The kernel shell in `kda_fwd_intra_kernel_sm100.hpp` uses a large warp-specialized split:
+
+- compute CUDA-core warps
+- inverse warp group
+- MMA warp
+- load warp
+- beta-loading warps
+
+This is the native Blackwell implementation that produces the intra-chunk matrices needed by later stages.
+
+
+5.5 Native SM100 recompute W/U call
+-----------------------------------
+
+Primary files:
+
+- `cula/kda/chunk_intra.py`
+- `csrc/api/kda_sm100.cu`
+- `csrc/kda/sm100/kda_fwd_recomp_w_u_kernel_sm100.hpp`
+- `csrc/kda/sm100/kda_fwd_recomp_w_u_mainloop_sm100.hpp`
+
+If `disable_recompute=False`, Python allocates:
+
+- `w`
+- `u`
+- `kg`
+
+and calls:
+
+- `cula_cuda.recompute_w_u_cuda(...)`
+
+The C++ wrapper again fills params and launches the SM100 kernel.
+
+This kernel has a different warp-role split:
+
+- prologue warp group
+- epilogue warp group
+- MMA warp
+- TMA load warp
+- auxiliary beta-loading warps
+
+So even inside the native SM100 path, there are multiple specialized kernels with different role decompositions.
+
+
+5.6 CuTe DSL state kernel
+-------------------------
+
+Primary file:
+- `cula/ops/chunk_delta_h.py`
+
+This file computes the inter-chunk recurrent state transition after the native intra-chunk pieces have been computed.
+
+At a conceptual level, it takes:
+
+- processed K-related data
+- `w`
+- `u`
+- gate data
+- initial state
+
+and produces:
+
+- `h`
+- `v_new`
+- `final_state`
+
+This is not a native `csrc/api` kernel.
+It is a CuTe DSL kernel defined in Python and compiled/launched from Python.
+
+Important onboarding insight:
+
+- cuLA does not treat "native C++" and "Python CuTe DSL" as separate product layers.
+- They are peers.
+- The repo uses whichever kernel-authoring style fits the operator stage.
+
+
+5.7 CuTe DSL output kernel
+--------------------------
+
+Primary file:
+- `cula/ops/fwd_o.py`
+
+This file computes the final output tensor after the state path has been advanced.
+
+Its documented formula is:
+
+- `O = scale * (q * 2^g) @ h + tril(Aqk) @ v_new`
+
+This is the final output assembly stage for the chunk path.
+
+Again:
+
+- defined in Python
+- compiled with CuTe DSL
+- launched directly from Python
+
+
+5.8 One-line summary of the hybrid chunk path
+---------------------------------------------
+
+`tests/test_kda.py`
+or
+`tests/test_kda_compare_fla.py`
+
+-> `cula.kda.chunk_kda(...)`
+-> prepare chunk metadata and gate values
+-> native SM100 intra-chunk kernel for `Aqk/Akk`
+-> native SM100 recompute kernel for `w/u/kg`
+-> CuTe DSL state kernel for `h/v_new/final_state`
+-> CuTe DSL output kernel for `o`
+-> FLA-based backward path when gradients are requested
+
+
+6. Build-Time Map
+-----------------
+
+Primary file:
+- `setup.py`
+
+This file explains what even exists at runtime.
+
+Key points:
+
+- Native extension name:
+  - `cula.cudac`
+
+- Always built:
+  - `csrc/api/pybind.cu`
+
+- Built when SM100/SM103 targets are enabled:
+  - `csrc/api/kda_sm100.cu`
+  - `csrc/kda/sm100/kda_fwd_sm100.cu`
+
+- Built when SM90 is enabled:
+  - `csrc/api/kda_sm90.cu`
+  - `csrc/kda/sm90/kda_fwd_sm90.cu`
+  - `csrc/kda/sm90/kda_fwd_sm90_safe_gate.cu`
+
+So if you are ever wondering "why does a Python symbol exist on one machine but not another?", `setup.py` is part of the answer.
+
+It also tells you:
+
+- the extension is architecture-conditional
+- `cutlass` is a submodule dependency
+- the build uses CUDA/C++20
+
+
+7. The Most Important Shape Changes To Remember
+-----------------------------------------------
+
+Hopper fused prefill:
+
+- public API in test:
+  - `q, k, v, g`: `[B, T, H, D]`
+  - `beta`: `[B, T, H]`
+  - `h0`: `[B, H, D, D]`
+
+- internal packed native API:
+  - `q, k, v, alpha`: `[packed_seq, H, D]`
+  - `beta`: `[packed_seq, H]`
+  - `cu_seqlens`: `[num_seqs + 1]`
+  - `state`: `[num_seqs, H, D, D]`
+
+Decode:
+
+- test/reference layout:
+  - state `[B, H, K, V]`
+
+- kernel layout:
+  - state `[B * H, V, K]`
+
+Chunk-KDA hybrid path:
+
+- public API stays mostly `[B, T, H, D]`
+- some native SM100 kernels flatten to packed representation temporarily
+- CuTe DSL output/state kernels operate on chunked views and metadata-driven varlen layouts
+
+
+8. Naming Translation Table
+---------------------------
+
+These names refer to the same ideas at different layers:
+
+- `g` in Python wrapper
+  -> becomes cumulative gate / decay representation
+  -> passed as `alpha` into native Hopper prefill
+
+- `initial_state`
+  -> recurrent state input
+  -> native C++ often treats this as `input_state`
+
+- `final_state`
+  -> recurrent state output
+  -> native C++ may allocate `output_state`
+
+- `packed_seq`
+  -> flattened total token count across all sequences
+
+- `cu_seqlens`
+  -> sequence boundaries for packed-token representation
+
+- `Aqk`
+  -> intra-chunk QK-like matrix
+
+- `Akk`
+  -> intra-chunk KK / inverse-related matrix used for later recomputation
+
+
+9. Practical "Where Should I Look?" Guide
+-----------------------------------------
+
+If your question is:
+
+"Where does the test start?"
+- `tests/test_kda_fused_fwd.py`
+- `tests/test_la_decode.py`
+- `tests/test_kda.py`
+
+"Where is GPU architecture dispatch?"
+- `cula/utils.py`
+
+"Where does Python cross into native C++?"
+- `csrc/api/pybind.cu`
+
+"Where is the Hopper fused prefill launch wrapper?"
+- `csrc/api/kda_sm90.cu`
+- `csrc/kda/sm90/kda_fwd_sm90.cu`
+
+"Where is the Hopper fused prefill actual kernel stack?"
+- `csrc/kda/sm90/prefill_kernel_kda_fwd_sm90.cuh`
+- `csrc/kda/sm90/kernel/builder_kda_fwd.hpp`
+- `csrc/kda/sm90/kernel/kernel_kda_fwd.hpp`
+- `csrc/kda/sm90/collective/mainloop_kda_fwd.hpp`
+
+"Where is decode?"
+- `cula/lightning/la_decode.py`
+
+"Where is the Blackwell chunk path?"
+- `cula/kda/chunk.py`
+- `cula/kda/chunk_fwd.py`
+- `cula/kda/chunk_intra.py`
+- `csrc/api/kda_sm100.cu`
+- `cula/ops/chunk_delta_h.py`
+- `cula/ops/fwd_o.py`
+
+
+10. Final Mental Model
+----------------------
+
+The easiest way to hold this repo in your head is:
+
+- Tests define the story.
+- Python wrappers decide shape normalization, architecture dispatch, and some preprocessing.
+- FLA helper ops provide gate and chunk metadata preprocessing.
+- Native extension code is used when cuLA wants explicit C++/CUTLASS kernels.
+- CuTe DSL is used when cuLA wants to author kernels in Python and JIT them directly.
+
+So the full repository is not "Python on top of C++".
+It is:
+
+- Python orchestration
+- plus FLA helper ops
+- plus native CUTLASS/CUDA kernels
+- plus Python-authored CuTe DSL kernels
+
+All of those are first-class citizens in the execution pipeline.
+
+
+11. If You Want To Trace One Path By Hand
+-----------------------------------------
+
+Do this exact exercise:
+
+1. Start at `tests/test_kda_fused_fwd.py` and follow only the `tri, tri_ht = cula_kda_fused_fwd(...)` call.
+2. Read `cula/utils.py::get_kda_fused_fwd`.
+3. Read `cula/kda/hopper_fused_fwd.py` all the way through `HopperChunkKDAFunction.forward`.
+4. Read `csrc/api/pybind.cu`.
+5. Read `csrc/api/kda_sm90.cu`.
+6. Read `csrc/kda/sm90/kda_fwd_sm90.cu`.
+7. Read `csrc/kda/sm90/prefill_kernel_kda_fwd_sm90.cuh`.
+8. Read `csrc/kda/sm90/kernel/builder_kda_fwd.hpp`.
+9. Skim `csrc/kda/sm90/kernel/kernel_kda_fwd.hpp` focusing on warp roles and pipelines.
+10. Skim `csrc/kda/sm90/collective/mainloop_kda_fwd.hpp` focusing on what data is loaded, what math is fused, and which helpers it pulls in.
+11. Then switch to `tests/test_la_decode.py` and repeat the same discipline for `run_la_decode(...)` and `linear_attention_decode(...)`.
+
+If you do only that, the whole repository will feel much less mysterious.
